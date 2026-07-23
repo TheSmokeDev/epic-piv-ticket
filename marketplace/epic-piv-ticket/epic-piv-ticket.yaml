@@ -1,0 +1,311 @@
+name: epic-piv-ticket
+description: |
+  One small, well-scoped GitHub issue in; a fully-gated DRAFT pull request
+  out. The loop: implement -> deterministic test gate -> adversarial
+  implementation review (codex, read-only sandbox) -> autonomous reconcile
+  rounds -> independent design review (any OpenAI-compatible model) ->
+  draft PR carrying the full gate trail. The workflow NEVER merges — you do.
+
+  Doctrine: AI decides, script resolves, AI consumes. Both review gates are
+  deterministic scripts (`piv-codex-gate.py`, `piv-design-gate.py`) whose
+  exit codes drive the reconcile loop — the loop's self-reports count for
+  nothing. Round caps live in the baked gate driver: implementation gate
+  max 3 rounds, design gate max 2; exhaustion stops the run with artifacts
+  instead of shipping an ungated PR.
+
+  Input: a brief containing `issue=<n>` (a small, deliberately-scoped GitHub
+  issue — roughly one testable concern; its body may link a design or
+  architecture doc the implementer inherits). Runs in an isolated worktree
+  per your .archon/config.yaml.
+
+  Requires: Archon >= 0.6.0, `gh` authed, `codex` CLI authed, and the
+  design-gate env (PIV_DESIGN_GATE_BASE_URL / _MODEL / an exported API key —
+  see the README).
+
+  State rides $ARTIFACTS_DIR (intake json, baked gate scripts, verdict
+  artifacts, reconcile log, pr url) — bash/until nodes read DISK, never yaml
+  interpolation (argument substitution inside bash nodes is unreliable on
+  some platforms).
+
+provider: claude
+model: sonnet
+
+nodes:
+  # ══════════════════════════════════════════════════════════════════
+  # INTAKE — parse `issue=<n>`, verify it exists and is OPEN, persist
+  # the run config to disk for every downstream bash/until node.
+  # ══════════════════════════════════════════════════════════════════
+  - id: intake
+    prompt: |
+      Parse this epic-piv-ticket run request into flat run config.
+      You configure a run; you modify NOTHING except the intake artifact.
+
+      Request: $ARGUMENTS
+
+      Rules:
+      - The request must contain an explicit ticket number: `issue=<n>`,
+        `#<n>`, or `issue <n>`. No number -> status "blocked" (never guess
+        or search for one — tickets are sliced deliberately).
+      - Verify with `gh issue view <n> --json state,title`: state must be
+        OPEN. CLOSED or missing -> status "blocked" with the reason.
+      - Write the config to `$ARTIFACTS_DIR/piv-intake.json` (UTF-8) as
+        {"status": "...", "issue": "<n>", "blocked_reason": "..."} with FLAT
+        string values, then output ONLY that same JSON object.
+    model: haiku
+    allowed_tools: ["Bash", "Write"]
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: ["ready", "blocked"]
+        issue:
+          type: string
+        blocked_reason:
+          type: string
+      required: [status, issue, blocked_reason]
+
+  # ══════════════════════════════════════════════════════════════════
+  # PREP — halt on blocked intake; bake the loop's deterministic gate
+  # driver with the issue number as a LITERAL (bash reads no dynamic
+  # yaml interpolation).
+  # ══════════════════════════════════════════════════════════════════
+  - id: prep
+    bash: |
+      set -euo pipefail
+      python - <<'PY'
+      import json, os, stat
+      from pathlib import Path
+
+      a = Path(os.environ["ARTIFACTS_DIR"])
+      cfg = json.loads((a / "piv-intake.json").read_text(encoding="utf-8"))
+      if cfg.get("status") != "ready":
+          raise SystemExit(f"intake blocked: {cfg.get('blocked_reason')}")
+      issue = int(str(cfg["issue"]).lstrip("#"))
+
+      until_sh = f"""#!/usr/bin/env bash
+      # BAKED by prep (issue #{issue}). exit 0 = loop ENDS (.gates-pass or
+      # .gates-exhausted says which); exit 1 = another reconcile round.
+      set -u
+      A="${{ARTIFACTS_DIR:?}}"
+      [ -f "$A/.gates-pass" ] && exit 0
+      [ -f "$A/.gates-exhausted" ] && exit 0
+      if [ ! -f "$A/.impl-pass" ]; then
+        ROUNDS=$(ls "$A"/codex-verdict-round*.md 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$ROUNDS" -ge 3 ]; then echo impl_gate_exhausted > "$A/.gates-exhausted"; exit 0; fi
+        if python .archon/scripts/piv-codex-gate.py --issue {issue} --artifacts "$A" --base "${{BASE_BRANCH:-main}}"; then
+          touch "$A/.impl-pass"
+        else
+          exit 1
+        fi
+      fi
+      if [ ! -f "$A/.design-pass" ]; then
+        ROUNDS=$(ls "$A"/design-verdict-round*.md 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$ROUNDS" -ge 2 ]; then echo design_gate_exhausted > "$A/.gates-exhausted"; exit 0; fi
+        if python .archon/scripts/piv-design-gate.py --issue {issue} --artifacts "$A" --auto --base "${{BASE_BRANCH:-main}}"; then
+          touch "$A/.design-pass"
+        else
+          exit 1
+        fi
+      fi
+      touch "$A/.gates-pass"
+      exit 0
+      """
+      status_sh = """#!/usr/bin/env bash
+      A="${ARTIFACTS_DIR:?}"
+      C=$(ls "$A"/codex-verdict-round*.md 2>/dev/null | wc -l | tr -d ' ')
+      D=$(ls "$A"/design-verdict-round*.md 2>/dev/null | wc -l | tr -d ' ')
+      if [ -f "$A/.gates-pass" ]; then echo "STATUS=pass"; else echo "STATUS=gate_exhausted"; fi
+      echo "IMPL_ROUNDS=$C"
+      echo "DESIGN_ROUNDS=$D"
+      [ -f "$A/.gates-exhausted" ] && cat "$A/.gates-exhausted"
+      exit 0
+      """
+      import textwrap
+      for name, body in (("until-gates-pass.sh", until_sh), ("gate-status.sh", status_sh)):
+          p = a / name
+          p.write_text(textwrap.dedent(body), encoding="utf-8", newline="\n")
+          p.chmod(p.stat().st_mode | stat.S_IEXEC)
+      print(f"baked gate scripts for issue #{issue}")
+      PY
+    depends_on: [intake]
+
+  # ══════════════════════════════════════════════════════════════════
+  # IMPLEMENT — one PIV ticket, fresh context. Records its exact
+  # touched-suite test command to piv-test-cmd.sh.
+  # ══════════════════════════════════════════════════════════════════
+  - id: implement
+    command: piv-ticket-implement
+    depends_on: [prep]
+    context: fresh
+    model: opus
+
+  # ══════════════════════════════════════════════════════════════════
+  # TEST GATE — deterministic re-execution of the implementer's recorded
+  # command. Physical re-validation; the implementer's own green counts
+  # for nothing. A missing recording halts the run loudly.
+  # ══════════════════════════════════════════════════════════════════
+  - id: test-gate
+    bash: |
+      set -euo pipefail
+      if [ ! -f "$ARTIFACTS_DIR/piv-test-cmd.sh" ]; then
+        echo "FATAL: implementer did not record piv-test-cmd.sh" >&2
+        exit 1
+      fi
+      bash "$ARTIFACTS_DIR/piv-test-cmd.sh"
+    depends_on: [implement]
+
+  # ══════════════════════════════════════════════════════════════════
+  # GATE LOOP — each iteration runs the baked gate driver and either
+  # relays the completion token (gates settled) or performs one
+  # reconcile round against the newest FAILED verdict. Round caps +
+  # exhaustion live in the baked driver, not in the loop.
+  # ══════════════════════════════════════════════════════════════════
+  - id: gate-loop
+    depends_on: [test-gate]
+    idle_timeout: 2700000
+    loop:
+      # Engine contract (Archon >= 0.6.0): the WORKER prints the `until:`
+      # token to end the loop. The baked script still DECIDES (exit 0 =
+      # settled, markers on disk); the worker only relays. gate-status
+      # re-reads the PHYSICAL markers afterward, so a relayed token
+      # without markers routes as exhausted — self-reports count for
+      # nothing.
+      fresh_context: true
+      until: PIV_GATES_SETTLED
+      max_iterations: 6
+      prompt: |
+        You are the epic-piv-ticket GATE RUNNER in a FRESH session — no
+        memory of previous iterations. State lives on disk.
+
+        1. Run exactly: `bash "$ARTIFACTS_DIR/until-gates-pass.sh"` and
+           capture its EXIT CODE. It runs the next gate round itself
+           (implementation gate, then design gate) and writes verdict
+           artifacts + marker files. It can take 10+ minutes — wait for it.
+
+        2. If the exit code is 0 (gates settled — `.gates-pass` or
+           `.gates-exhausted` now exists): print PIV_GATES_SETTLED on its
+           own line, then stop.
+
+        3. If the exit code is 1 (a gate FAILED with findings): follow
+           `.archon/commands/piv-ticket-reconcile.md` VERBATIM — find the
+           newest FAILED verdict artifact in `$ARTIFACTS_DIR`, verify every
+           finding against the actual code, fix confirmed ones (regression
+           test per finding), refute wrong ones with receipts in
+           `$ARTIFACTS_DIR/piv-reconcile-log.md`, re-run the recorded
+           suites, commit. Then END the iteration WITHOUT writing the
+           completion token anywhere in your output — the next iteration
+           re-runs the gates on your fixes.
+
+  # ══════════════════════════════════════════════════════════════════
+  # GATE STATUS — one deterministic script read, flat output for routing.
+  # ══════════════════════════════════════════════════════════════════
+  - id: gate-status
+    prompt: |
+      Run exactly this command and report its result:
+
+          bash "$ARTIFACTS_DIR/gate-status.sh"
+
+      Emit STATUS as `gates`, plus a one-line summary including the
+      IMPL_ROUNDS / DESIGN_ROUNDS counts. Do not editorialize; do not run
+      anything else.
+    depends_on: [gate-loop]
+    model: haiku
+    allowed_tools: ["Bash"]
+    output_format:
+      type: object
+      properties:
+        gates:
+          type: string
+          enum: ["pass", "gate_exhausted"]
+        summary:
+          type: string
+      required: [gates, summary]
+
+  # ══════════════════════════════════════════════════════════════════
+  # DRAFT PR — gates passed. Push and open a DRAFT PR carrying the full
+  # gate trail. The workflow never merges.
+  # ══════════════════════════════════════════════════════════════════
+  - id: draft-pr
+    prompt: |
+      Gates PASSED for this ticket ($gate-status.output.summary). Open the
+      draft PR.
+
+      1. Read `$ARTIFACTS_DIR/piv-intake.json` for the issue number.
+      2. Commit hygiene: stage ONLY source files that are part of the ticket
+         by name (`git add <path1> <path2>`; never `git add -A`/`.`/`-u`).
+         Never commit anything under `$ARTIFACTS_DIR`, scratch files, or
+         PR-body files. Verify with `git status --porcelain`.
+      3. Push: `git push -u origin HEAD`.
+      4. Compose the PR body from the artifacts: scope + receipts from
+         `$ARTIFACTS_DIR/piv-implementation.md`, the verbatim test tail, a
+         "## Gate trail" section listing every `codex-verdict-round*.md` /
+         `design-verdict-round*.md` round with its verdict line and the
+         reconcile dispositions from `piv-reconcile-log.md`. End the body
+         with `Closes #<issue>` (exactly that keyword form, so the issue
+         auto-closes on merge), then `$PIV_COMMIT_SIGNOFF` if that env var
+         is non-empty. Write it to `$ARTIFACTS_DIR/pr-body.md` (never
+         inside the worktree).
+      5. If `gh pr list --head $(git branch --show-current)` shows an
+         existing PR, skip creation. Otherwise:
+         `gh pr create --draft --base $BASE_BRANCH --body-file "$ARTIFACTS_DIR/pr-body.md"`
+         with a concise imperative title under 70 chars.
+      6. Capture identifiers:
+         ```bash
+         gh pr view --json url -q ".url" > "$ARTIFACTS_DIR/.pr-url"
+         gh pr view --json number -q ".number" > "$ARTIFACTS_DIR/.pr-number"
+         ```
+    depends_on: [gate-status]
+    when: "$gate-status.output.gates == 'pass'"
+    context: fresh
+
+  # ══════════════════════════════════════════════════════════════════
+  # EXHAUSTED — round caps hit without a clean pass. Stop with receipts;
+  # a human reconciles by hand. No PR is opened.
+  # ══════════════════════════════════════════════════════════════════
+  - id: exhausted-report
+    bash: |
+      set -u
+      echo "GATE EXHAUSTED — no PR opened. Human reconciliation required."
+      echo "Artifacts: $ARTIFACTS_DIR"
+      ls -la "$ARTIFACTS_DIR" || true
+      exit 0
+    depends_on: [gate-status]
+    when: "$gate-status.output.gates == 'gate_exhausted'"
+
+  # ══════════════════════════════════════════════════════════════════
+  # REPORT — final machine-readable receipt.
+  # ══════════════════════════════════════════════════════════════════
+  - id: report
+    prompt: |
+      Emit the final run receipt. Read `$ARTIFACTS_DIR/piv-intake.json`,
+      `$ARTIFACTS_DIR/.pr-url` (may be absent), and run
+      `bash "$ARTIFACTS_DIR/gate-status.sh"` for the round counts.
+
+      Output ONLY a JSON object:
+      {"status": "pr_drafted" | "gate_exhausted" | "blocked",
+       "issue": "<n>",
+       "pr_url": "<url or empty>",
+       "impl_rounds": "<n>", "design_rounds": "<n>",
+       "artifacts_dir": "<path>"}
+    depends_on: [draft-pr, exhausted-report]
+    trigger_rule: one_success
+    model: haiku
+    allowed_tools: ["Bash", "Read"]
+    output_format:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: ["pr_drafted", "gate_exhausted", "blocked"]
+        issue:
+          type: string
+        pr_url:
+          type: string
+        impl_rounds:
+          type: string
+        design_rounds:
+          type: string
+        artifacts_dir:
+          type: string
+      required: [status, issue, pr_url, impl_rounds, design_rounds, artifacts_dir]
